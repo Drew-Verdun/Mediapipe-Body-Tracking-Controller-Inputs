@@ -1,0 +1,619 @@
+import tkinter as tk
+from tkinter import Canvas, PhotoImage, ttk
+import vgamepad as vg
+import threading
+import queue
+import cv2
+import mediapipe as mp
+import numpy as np
+import math
+from collections import deque
+import time
+
+# --- Constants ---
+JOYSTICK_MAX_VAL = 1.0
+JOYSTICK_MIN_VAL = -1.0
+JOYSTICK_CENTER = 0.0
+
+# --- Base Torso Yaw Angle Thresholds (Left Stick X-axis) ---
+# These will be multiplied by the UI sensitivity slider
+BASE_YAW_DEADZONE_NORMALIZED = 0.03
+BASE_YAW_MAX_NORMALIZED_LEFT = 0.1
+BASE_YAW_MAX_NORMALIZED_RIGHT = 0.05
+
+# --- Base Torso Pitch Constants (Left Stick Y-axis) ---
+BASE_PITCH_DEADZONE_NORMALIZED = 0.02
+BASE_PITCH_FORWARD_THRESHOLD = 0.05
+BASE_PITCH_BACKWARD_THRESHOLD = -0.08
+
+# --- Base Head Yaw Constants (Right Stick X-axis) ---
+BASE_HEAD_YAW_DEADZONE = 0.025
+BASE_HEAD_YAW_MAX_NORMALIZED = 0.032
+
+# --- Calibration Delay Constant ---
+CALIBRATION_DELAY_SECONDS = 3
+
+# --- MediaPipe Setup ---
+mp_pose = mp.solutions.pose
+mp_drawing = mp.solutions.drawing_utils
+mp_drawing_styles = mp.solutions.drawing_styles
+
+# --- Global Queues for Thread Communication ---
+frame_queue = queue.Queue(maxsize=1)
+joystick_data_queue = queue.Queue(maxsize=1)
+
+# --- Threading Event for Stopping ---
+stop_event = threading.Event()
+
+class JoystickTestGUI:
+    def __init__(self, master):
+        self.master = master
+        master.title("Virtual Joystick & MediaPipe Tracker")
+
+        self.gamepad = vg.VX360Gamepad()
+
+        # Calibration state
+        self.calibrated = False
+        self.calibration_offset_x = 0.0 # Stores the nose_x - shoulder_mid_x at calibration (torso yaw)
+        self.calibration_offset_y = 0.0 # Stores the shoulder_mid_y - hip_mid_y at calibration (torso pitch)
+        self.calibration_head_yaw_offset = 0.0 # Stores the nose_x - ear_mid_x at calibration (head yaw)
+
+
+        # Pop-out window references
+        self.popout_camera_window = None
+        self.popout_camera_canvas = None
+        self.popout_settings_window = None
+
+        # --- GUI Elements - Main Window ---
+        self.video_frame = tk.Frame(master, width=640, height=480, bg="black")
+        self.video_frame.grid(row=0, column=0, rowspan=5, padx=10, pady=10)
+        self.video_canvas = Canvas(self.video_frame, width=640, height=480, bg="black")
+        self.video_canvas.pack()
+
+        input_frame = tk.LabelFrame(master, text="Joystick Output", padx=10, pady=10)
+        input_frame.grid(row=0, column=1, padx=10, pady=10, sticky="nsew", rowspan=4)
+
+        # Left Stick X (Torso Yaw)
+        tk.Label(input_frame, text="Left Stick X (Torso Yaw):").grid(row=0, column=0, sticky="w")
+        self.ls_x_scale = tk.Scale(input_frame, from_=JOYSTICK_MIN_VAL, to=JOYSTICK_MAX_VAL, orient=tk.HORIZONTAL, length=200, resolution=0.01)
+        self.ls_x_scale.set(JOYSTICK_CENTER)
+        self.ls_x_scale.grid(row=0, column=1, sticky="ew")
+        self.ls_x_label = tk.Label(input_frame, text=f"{JOYSTICK_CENTER:.2f}")
+        self.ls_x_label.grid(row=0, column=2, sticky="w")
+
+        # Left Stick Y (Torso Pitch)
+        tk.Label(input_frame, text="Left Stick Y (Torso Pitch):").grid(row=1, column=0, sticky="w")
+        self.ls_y_scale = tk.Scale(input_frame, from_=JOYSTICK_MIN_VAL, to=JOYSTICK_MAX_VAL, orient=tk.HORIZONTAL, length=200, resolution=0.01)
+        self.ls_y_scale.set(JOYSTICK_CENTER)
+        self.ls_y_scale.grid(row=1, column=1, sticky="ew")
+        self.ls_y_label = tk.Label(input_frame, text=f"{JOYSTICK_CENTER:.2f}")
+        self.ls_y_label.grid(row=1, column=2, sticky="w")
+
+        # Right Stick X (Head Yaw)
+        tk.Label(input_frame, text="Right Stick X (Head Yaw):").grid(row=2, column=0, sticky="w")
+        self.rs_x_scale = tk.Scale(input_frame, from_=JOYSTICK_MIN_VAL, to=JOYSTICK_MAX_VAL, orient=tk.HORIZONTAL, length=200, resolution=0.01)
+        self.rs_x_scale.set(JOYSTICK_CENTER)
+        self.rs_x_scale.grid(row=2, column=1, sticky="ew")
+        self.rs_x_label = tk.Label(input_frame, text=f"{JOYSTICK_CENTER:.2f}")
+        self.rs_x_label.grid(row=2, column=2, sticky="w")
+
+        # Right Stick Y (Cam Pitch - Unused)
+        tk.Label(input_frame, text="Right Stick Y (Cam Pitch):").grid(row=3, column=0, sticky="w")
+        self.rs_y_scale = tk.Scale(input_frame, from_=JOYSTICK_MIN_VAL, to=JOYSTICK_MAX_VAL, orient=tk.HORIZONTAL, length=200, resolution=0.01)
+        self.rs_y_scale.set(JOYSTICK_CENTER)
+        self.rs_y_scale.grid(row=3, column=1, sticky="ew")
+        self.rs_y_label = tk.Label(input_frame, text=f"{JOYSTICK_CENTER:.2f}")
+        self.rs_y_label.grid(row=3, column=2, sticky="w")
+
+        # Calibration Button
+        self.calibrate_button = tk.Button(master, text="Calibrate Straight", command=self.start_calibration)
+        self.calibrate_button.grid(row=4, column=1, pady=10)
+        self.calibration_status_label = tk.Label(master, text="Status: Not Calibrated", fg="red")
+        self.calibration_status_label.grid(row=5, column=1, sticky="w", padx=10)
+
+        # Pop-out Camera Button
+        self.popout_camera_button = tk.Button(master, text="Pop-out Camera", command=self.toggle_popout_camera)
+        self.popout_camera_button.grid(row=6, column=1, pady=5)
+
+        # Pop-out Settings Button
+        self.popout_settings_button = tk.Button(master, text="Open Settings", command=self.toggle_popout_settings)
+        self.popout_settings_button.grid(row=7, column=1, pady=5)
+
+        # --- Webcam Selector Elements ---
+        tk.Label(master, text="Select Webcam:").grid(row=8, column=1, sticky="w", padx=10, pady=5)
+        self.camera_options = self.find_available_cameras()
+        self.selected_camera_id = tk.IntVar(master)
+        if self.camera_options:
+            self.selected_camera_id.set(self.camera_options[0][1])
+        else:
+            self.selected_camera_id.set(-1)
+
+        self.camera_selector = ttk.Combobox(master, textvariable=self.selected_camera_id, state="readonly")
+        self.camera_selector['values'] = [name for name, id in self.camera_options]
+        self.camera_selector.grid(row=9, column=1, sticky="ew", padx=10, pady=5)
+        self.camera_selector.bind("<<ComboboxSelected>>", self.on_camera_selected)
+        self.selected_camera_id_to_switch = self.selected_camera_id.get()
+
+        # Initialize sliders as None, they will be populated when settings window opens
+        self.ls_x_sens_slider = None
+        self.ls_x_deadzone_slider = None
+        self.ls_y_sens_slider = None
+        self.ls_y_deadzone_slider = None
+        self.rs_x_sens_slider = None
+        self.rs_x_deadzone_slider = None
+
+        self.update_gui()
+        self.update_video_feed()
+
+        self.cap = None
+        self.mediapipe_thread = threading.Thread(target=self.run_mediapipe_tracking, daemon=True)
+        self.mediapipe_thread.start()
+
+        master.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+    def find_available_cameras(self):
+        available_cameras = []
+        for i in range(10):
+            try:
+                cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
+                if cap.isOpened():
+                    ret, test_frame = cap.read()
+                    if ret:
+                        available_cameras.append((f"Camera {i}", i))
+                    else:
+                        print(f"Camera {i} found but failed to read a frame.")
+                    cap.release()
+            except cv2.error as e:
+                pass
+        if not available_cameras:
+            print("No cameras found. Please check your webcam connections and permissions.")
+        return available_cameras
+
+    def on_camera_selected(self, event=None):
+        selected_name = self.camera_selector.get()
+        selected_id = -1
+        for name, camera_id in self.camera_options:
+            if name == selected_name:
+                selected_id = camera_id
+                break
+
+        if selected_id != -1:
+            print(f"Switching to camera ID: {selected_id}")
+            self.selected_camera_id_to_switch = selected_id
+        else:
+            print("Invalid camera selection.")
+
+    def update_gui(self):
+        while not joystick_data_queue.empty():
+            joystick_state = joystick_data_queue.get_nowait()
+            self.ls_x_scale.set(joystick_state['left_stick_x'])
+            self.ls_x_label.config(text=f"{joystick_state['left_stick_x']:.2f}")
+            self.ls_y_scale.set(joystick_state['left_stick_y'])
+            self.ls_y_label.config(text=f"{joystick_state['left_stick_y']:.2f}")
+            self.rs_x_scale.set(joystick_state['right_stick_x'])
+            self.rs_x_label.config(text=f"{joystick_state['right_stick_x']:.2f}")
+            self.rs_y_label.config(text=f"{JOYSTICK_CENTER:.2f}") # Always display center for unused Y
+
+        self.master.after(50, self.update_gui)
+
+    def update_video_feed(self):
+        if not frame_queue.empty():
+            png_data = frame_queue.get_nowait()
+            self.photo = PhotoImage(data=png_data)
+
+            self.video_canvas.create_image(0, 0, image=self.photo, anchor=tk.NW)
+
+            if self.popout_camera_window and self.popout_camera_window.winfo_exists():
+                self.popout_camera_window.photo = self.photo
+                self.popout_camera_canvas.create_image(0, 0, image=self.popout_camera_window.photo, anchor=tk.NW)
+            else:
+                self.popout_camera_window = None
+
+        self.master.after(10, self.update_video_feed)
+
+    def toggle_popout_camera(self):
+        if self.popout_camera_window and self.popout_camera_window.winfo_exists():
+            self.popout_camera_window.destroy()
+            self.popout_camera_window = None
+            self.popout_camera_canvas = None
+            self.popout_camera_button.config(text="Pop-out Camera")
+        else:
+            self.popout_camera_window = tk.Toplevel(self.master)
+            self.popout_camera_window.title("Camera Feed (Pop-out)")
+            self.popout_camera_window.geometry("640x480")
+            self.popout_camera_window.resizable(False, False)
+
+            self.popout_camera_canvas = Canvas(self.popout_camera_window, width=640, height=480, bg="black")
+            self.popout_camera_canvas.pack()
+
+            self.popout_camera_window.protocol("WM_DELETE_WINDOW", self.toggle_popout_camera)
+            self.popout_camera_button.config(text="Close Pop-out")
+
+    def toggle_popout_settings(self):
+        if self.popout_settings_window and self.popout_settings_window.winfo_exists():
+            self.popout_settings_window.destroy()
+            self.popout_settings_window = None
+            self.popout_settings_button.config(text="Open Settings")
+        else:
+            self.popout_settings_window = tk.Toplevel(self.master)
+            self.popout_settings_window.title("Tracking Settings")
+            self.popout_settings_window.resizable(False, False)
+
+            settings_frame = tk.LabelFrame(self.popout_settings_window, text="Sensitivity & Deadzone Settings", padx=10, pady=10)
+            settings_frame.pack(padx=10, pady=10)
+
+            row_idx = 0
+
+            # --- Left Stick X (Torso Yaw) Settings ---
+            tk.Label(settings_frame, text="Torso Yaw Sensitivity:").grid(row=row_idx, column=0, sticky="w")
+            self.ls_x_sens_slider = tk.Scale(settings_frame, from_=0.1, to=3.0, orient=tk.HORIZONTAL, length=250, resolution=0.05, label="Multiplier")
+            self.ls_x_sens_slider.set(1.0) # Default
+            self.ls_x_sens_slider.grid(row=row_idx, column=1, sticky="ew")
+            row_idx += 1
+
+            tk.Label(settings_frame, text="Torso Yaw Deadzone:").grid(row=row_idx, column=0, sticky="w")
+            self.ls_x_deadzone_slider = tk.Scale(settings_frame, from_=0.0, to=0.1, orient=tk.HORIZONTAL, length=250, resolution=0.005, label="Normalized Value")
+            self.ls_x_deadzone_slider.set(BASE_YAW_DEADZONE_NORMALIZED)
+            self.ls_x_deadzone_slider.grid(row=row_idx, column=1, sticky="ew")
+            row_idx += 1
+            tk.Label(settings_frame, text="").grid(row=row_idx, column=0, pady=5) # Spacer
+            row_idx += 1
+
+
+            # --- Left Stick Y (Torso Pitch) Settings ---
+            tk.Label(settings_frame, text="Torso Pitch Sensitivity:").grid(row=row_idx, column=0, sticky="w")
+            self.ls_y_sens_slider = tk.Scale(settings_frame, from_=0.1, to=3.0, orient=tk.HORIZONTAL, length=250, resolution=0.05, label="Multiplier")
+            self.ls_y_sens_slider.set(1.0)
+            self.ls_y_sens_slider.grid(row=row_idx, column=1, sticky="ew")
+            row_idx += 1
+
+            tk.Label(settings_frame, text="Torso Pitch Deadzone:").grid(row=row_idx, column=0, sticky="w")
+            self.ls_y_deadzone_slider = tk.Scale(settings_frame, from_=0.0, to=0.1, orient=tk.HORIZONTAL, length=250, resolution=0.005, label="Normalized Value")
+            self.ls_y_deadzone_slider.set(BASE_PITCH_DEADZONE_NORMALIZED)
+            self.ls_y_deadzone_slider.grid(row=row_idx, column=1, sticky="ew")
+            row_idx += 1
+            tk.Label(settings_frame, text="").grid(row=row_idx, column=0, pady=5) # Spacer
+            row_idx += 1
+
+            # --- Right Stick X (Head Yaw) Settings ---
+            tk.Label(settings_frame, text="Head Yaw Sensitivity:").grid(row=row_idx, column=0, sticky="w")
+            self.rs_x_sens_slider = tk.Scale(settings_frame, from_=0.1, to=3.0, orient=tk.HORIZONTAL, length=250, resolution=0.05, label="Multiplier")
+            self.rs_x_sens_slider.set(1.0)
+            self.rs_x_sens_slider.grid(row=row_idx, column=1, sticky="ew")
+            row_idx += 1
+
+            tk.Label(settings_frame, text="Head Yaw Deadzone:").grid(row=row_idx, column=0, sticky="w")
+            self.rs_x_deadzone_slider = tk.Scale(settings_frame, from_=0.0, to=0.1, orient=tk.HORIZONTAL, length=250, resolution=0.005, label="Normalized Value")
+            self.rs_x_deadzone_slider.set(BASE_HEAD_YAW_DEADZONE)
+            self.rs_x_deadzone_slider.grid(row=row_idx, column=1, sticky="ew")
+            row_idx += 1
+
+
+            self.popout_settings_window.protocol("WM_DELETE_WINDOW", self.toggle_popout_settings)
+            self.popout_settings_button.config(text="Close Settings")
+
+    def perform_calibration(self):
+        self.calibrated = False
+        self.calibration_status_label.config(text="Status: Calibrating...", fg="orange")
+        print("Calibrating... Please look straight at the camera.")
+
+    def start_calibration(self):
+        self.calibrate_button.config(state=tk.DISABLED)
+        print(f"Calibration starting in {CALIBRATION_DELAY_SECONDS} seconds...")
+        self.countdown_step(CALIBRATION_DELAY_SECONDS)
+
+    def countdown_step(self, count):
+        if count > 0:
+            self.calibration_status_label.config(text=f"Calibrating in {count}...", fg="blue")
+            self.master.after(1000, self.countdown_step, count - 1)
+        else:
+            self.calibration_status_label.config(text="Calibrating NOW!", fg="orange")
+            self.perform_calibration()
+
+    def calculate_torso_yaw(self, landmarks):
+        nose = landmarks[mp_pose.PoseLandmark.NOSE.value]
+        left_shoulder = landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value]
+        right_shoulder = landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value]
+
+        if nose.visibility < 0.7 or left_shoulder.visibility < 0.7 or right_shoulder.visibility < 0.7:
+            return None
+
+        shoulder_mid_x = (left_shoulder.x + right_shoulder.x) / 2
+        relative_nose_x = nose.x - shoulder_mid_x
+
+        return -relative_nose_x # Invert to make looking right positive, left negative relative to shoulders
+
+    def map_yaw_to_joystick(self, relative_yaw):
+        if not self.calibrated:
+            return JOYSTICK_CENTER
+
+        # Get current deadzone and sensitivity from UI sliders, or use base values if not initialized
+        current_deadzone = BASE_YAW_DEADZONE_NORMALIZED
+        current_sensitivity_multiplier = 1.0 # Default multiplier
+        if self.ls_x_deadzone_slider and self.ls_x_sens_slider and self.ls_x_deadzone_slider.winfo_exists() and self.ls_x_sens_slider.winfo_exists():
+            current_deadzone = self.ls_x_deadzone_slider.get()
+            current_sensitivity_multiplier = self.ls_x_sens_slider.get()
+
+        yaw_max_left = BASE_YAW_MAX_NORMALIZED_LEFT * current_sensitivity_multiplier
+        yaw_max_right = BASE_YAW_MAX_NORMALIZED_RIGHT * current_sensitivity_multiplier
+
+        adjusted_yaw = relative_yaw - self.calibration_offset_x
+
+        if abs(adjusted_yaw) < current_deadzone:
+            return JOYSTICK_CENTER
+
+        if adjusted_yaw > 0: # Body turned left (negative joystick output desired)
+            clamped_yaw = min(adjusted_yaw, yaw_max_left)
+            joystick_val = (clamped_yaw - current_deadzone) / (yaw_max_left - current_deadzone) if (yaw_max_left - current_deadzone) != 0 else 0
+            return max(JOYSTICK_MIN_VAL, min(JOYSTICK_CENTER, -joystick_val))
+        else: # Body turned right (positive joystick output desired)
+            clamped_yaw = max(adjusted_yaw, -yaw_max_right)
+            joystick_val = (clamped_yaw + current_deadzone) / (yaw_max_right - current_deadzone) if (yaw_max_right - current_deadzone) != 0 else 0
+            return max(JOYSTICK_CENTER, min(JOYSTICK_MAX_VAL, -joystick_val))
+
+
+    def calculate_torso_pitch(self, landmarks):
+        left_shoulder = landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value]
+        right_shoulder = landmarks[mp_pose.PoseLandmark.RIGHT_SHOULDER.value]
+        left_hip = landmarks[mp_pose.PoseLandmark.LEFT_HIP.value]
+        right_hip = landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value]
+
+        if (left_shoulder.visibility < 0.7 or right_shoulder.visibility < 0.7 or
+            left_hip.visibility < 0.7 or right_hip.visibility < 0.7):
+            return None
+
+        shoulder_mid_y = (left_shoulder.y + right_shoulder.y) / 2
+        hip_mid_y = (left_hip.y + right_hip.y) / 2
+
+        raw_torso_pitch = shoulder_mid_y - hip_mid_y
+        return raw_torso_pitch
+
+    def map_pitch_to_joystick(self, raw_torso_pitch):
+        if not self.calibrated:
+            return JOYSTICK_CENTER
+
+        # Get current deadzone and sensitivity from UI sliders, or use base values if not initialized
+        current_deadzone = BASE_PITCH_DEADZONE_NORMALIZED
+        current_sensitivity_multiplier = 1.0 # Default multiplier
+        if self.ls_y_deadzone_slider and self.ls_y_sens_slider and self.ls_y_deadzone_slider.winfo_exists() and self.ls_y_sens_slider.winfo_exists():
+            current_deadzone = self.ls_y_deadzone_slider.get()
+            current_sensitivity_multiplier = self.ls_y_sens_slider.get()
+
+        pitch_forward_threshold = BASE_PITCH_FORWARD_THRESHOLD * current_sensitivity_multiplier
+        pitch_backward_threshold = BASE_PITCH_BACKWARD_THRESHOLD * current_sensitivity_multiplier
+
+        adjusted_pitch = raw_torso_pitch - self.calibration_offset_y
+
+        if abs(adjusted_pitch) < current_deadzone:
+            return JOYSTICK_CENTER
+
+        if adjusted_pitch > 0: # Leaning forward (positive adjusted_pitch)
+            clamped_pitch = min(adjusted_pitch, pitch_forward_threshold)
+            joystick_val = (clamped_pitch - current_deadzone) / \
+                           (pitch_forward_threshold - current_deadzone) if (pitch_forward_threshold - current_deadzone) != 0 else 0
+            return max(JOYSTICK_CENTER, min(JOYSTICK_MAX_VAL, joystick_val))
+        else: # Leaning backward (negative adjusted_pitch)
+            clamped_pitch = max(adjusted_pitch, pitch_backward_threshold)
+            joystick_val = (clamped_pitch + current_deadzone) / \
+                           (pitch_backward_threshold - current_deadzone) if (pitch_backward_threshold - current_deadzone) != 0 else 0
+            return max(JOYSTICK_MIN_VAL, min(JOYSTICK_MAX_VAL, joystick_val)) # Inverted to make leaning back negative
+
+    def calculate_head_yaw(self, landmarks):
+        nose = landmarks[mp_pose.PoseLandmark.NOSE.value]
+        left_ear = landmarks[mp_pose.PoseLandmark.LEFT_EAR.value]
+        right_ear = landmarks[mp_pose.PoseLandmark.RIGHT_EAR.value]
+
+        if nose.visibility < 0.7 or left_ear.visibility < 0.7 or right_ear.visibility < 0.7:
+            return None
+
+        ear_mid_x = (left_ear.x + right_ear.x) / 2
+        relative_head_yaw = nose.x - ear_mid_x
+
+        return relative_head_yaw
+
+    def map_head_yaw_to_joystick(self, head_yaw_relative):
+        if not self.calibrated:
+            return JOYSTICK_CENTER
+
+        # Get current deadzone and sensitivity from UI sliders, or use base values if not initialized
+        current_deadzone = BASE_HEAD_YAW_DEADZONE
+        current_sensitivity_multiplier = 1.0 # Default multiplier
+        if self.rs_x_deadzone_slider and self.rs_x_sens_slider and self.rs_x_deadzone_slider.winfo_exists() and self.rs_x_sens_slider.winfo_exists():
+            current_deadzone = self.rs_x_deadzone_slider.get()
+            current_sensitivity_multiplier = self.rs_x_sens_slider.get()
+
+        head_yaw_max = BASE_HEAD_YAW_MAX_NORMALIZED * current_sensitivity_multiplier
+
+        adjusted_head_yaw = head_yaw_relative - self.calibration_head_yaw_offset
+
+        if abs(adjusted_head_yaw) < current_deadzone:
+            return JOYSTICK_CENTER
+
+        if adjusted_head_yaw > 0: # Looking right
+            clamped_yaw = min(adjusted_head_yaw, head_yaw_max)
+            joystick_val = (clamped_yaw - current_deadzone) / (head_yaw_max - current_deadzone) if (head_yaw_max - current_deadzone) != 0 else 0
+            return max(JOYSTICK_CENTER, min(JOYSTICK_MAX_VAL, joystick_val))
+        else: # Looking left
+            clamped_yaw = max(adjusted_head_yaw, -head_yaw_max)
+            joystick_val = (clamped_yaw + current_deadzone) / (head_yaw_max - current_deadzone) if (head_yaw_max - current_deadzone) != 0 else 0
+            return max(JOYSTICK_MIN_VAL, min(JOYSTICK_MAX_VAL, joystick_val))
+
+    def run_mediapipe_tracking(self):
+        current_camera_id = self.selected_camera_id.get()
+        print(f"Attempting to open initial webcam with ID: {current_camera_id}")
+        self.cap = cv2.VideoCapture(current_camera_id, cv2.CAP_DSHOW)
+
+        if not self.cap.isOpened():
+            print(f"ERROR: Could not open initial webcam (ID: {current_camera_id}). Please check if it's in use by another application or if you have permissions.")
+            self.master.after(0, lambda: self.calibration_status_label.config(text=f"ERROR: Camera {current_camera_id} not found/opened", fg="red"))
+            stop_event.set()
+            return
+
+        print(f"Successfully opened initial webcam with ID: {current_camera_id}")
+
+        with mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5) as pose:
+            while not stop_event.is_set():
+                if self.selected_camera_id_to_switch != current_camera_id:
+                    print(f"Attempting to switch camera from {current_camera_id} to {self.selected_camera_id_to_switch}")
+                    if self.cap and self.cap.isOpened():
+                        self.cap.release()
+                    current_camera_id = self.selected_camera_id_to_switch
+                    self.cap = cv2.VideoCapture(current_camera_id, cv2.CAP_DSHOW)
+                    if not self.cap.isOpened():
+                        print(f"ERROR: Failed to switch to camera ID: {current_camera_id}. It might be in use or unavailable.")
+                        self.master.after(0, lambda: self.calibration_status_label.config(text=f"ERROR: Camera {current_camera_id} failed to open", fg="red"))
+                        stop_event.set()
+                        break
+                    else:
+                        print(f"SUCCESS: Switched to camera ID: {current_camera_id}")
+                        self.calibrated = False
+                        self.master.after(0, lambda: self.calibration_status_label.config(text="Status: Switched Camera - Needs Recalibration", fg="orange"))
+
+
+                try:
+                    ret, frame = self.cap.read()
+                    if not ret:
+                        print(f"WARNING: Failed to grab frame from webcam ID {current_camera_id}. Skipping frame and retrying...")
+                        time.sleep(0.01)
+                        continue
+
+                    frame = cv2.flip(frame, 1)
+                    image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    image.flags.writeable = False
+                    results = pose.process(image)
+                    image.flags.writeable = True
+                    image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+                    current_joystick_x = JOYSTICK_CENTER # Left Stick X (Torso Yaw)
+                    current_joystick_y = JOYSTICK_CENTER # Left Stick Y (Torso Pitch)
+                    current_right_joystick_x = JOYSTICK_CENTER # Right Stick X (Head Yaw)
+                    current_right_joystick_y = JOYSTICK_CENTER # Right Stick Y (Unused)
+
+                    if not results.pose_landmarks:
+                        pass
+                    else:
+                        mp_drawing.draw_landmarks(
+                            image,
+                            results.pose_landmarks,
+                            mp_pose.POSE_CONNECTIONS,
+                            landmark_drawing_spec=mp_drawing_styles.get_default_pose_landmarks_style())
+
+                        # CALIBRATION LOGIC
+                        if not self.calibrated and self.calibration_status_label['text'] == "Status: Calibrating...":
+                            nose = results.pose_landmarks.landmark[mp_pose.PoseLandmark.NOSE.value]
+                            left_shoulder = results.pose_landmarks.landmark[mp_pose.PoseLandmark.LEFT_SHOULDER.value]
+                            right_shoulder = results.pose_landmarks.landmark[mp_pose.PoseLandmark.RIGHT_SHOULDER.value]
+                            left_hip = results.pose_landmarks.landmark[mp_pose.PoseLandmark.LEFT_HIP.value]
+                            right_hip = results.pose_landmarks.landmark[mp_pose.PoseLandmark.RIGHT_HIP.value]
+                            left_ear = results.pose_landmarks.landmark[mp_pose.PoseLandmark.LEFT_EAR.value]
+                            right_ear = results.pose_landmarks.landmark[mp_pose.PoseLandmark.RIGHT_EAR.value]
+
+
+                            if (nose.visibility > 0.8 and left_shoulder.visibility > 0.8 and
+                                right_shoulder.visibility > 0.8 and left_hip.visibility > 0.8 and
+                                right_hip.visibility > 0.8 and left_ear.visibility > 0.8 and
+                                right_ear.visibility > 0.8):
+
+                                # Calibrate Torso Yaw
+                                shoulder_mid_x = (left_shoulder.x + right_shoulder.x) / 2
+                                self.calibration_offset_x = nose.x - shoulder_mid_x
+
+                                # Calibrate Torso Pitch
+                                raw_pitch_at_cal = self.calculate_torso_pitch(results.pose_landmarks.landmark)
+                                if raw_pitch_at_cal is not None:
+                                    self.calibration_offset_y = raw_pitch_at_cal
+                                else:
+                                    print("Pitch calibration failed during overall calibration. Recalibrating.")
+                                    self.master.after(0, lambda: self.calibration_status_label.config(text="Status: Recalibrate - Pitch Calibration Failed", fg="orange"))
+                                    self.master.after(0, lambda: self.calibrate_button.config(state=tk.NORMAL))
+                                    continue
+
+
+                                # Calibrate Head Yaw
+                                ear_mid_x_at_cal = (left_ear.x + right_ear.x) / 2
+                                self.calibration_head_yaw_offset = nose.x - ear_mid_x_at_cal
+
+
+                                self.calibrated = True
+                                self.master.after(0, lambda: self.calibration_status_label.config(text="Status: Calibrated", fg="green"))
+                                self.master.after(0, lambda: self.calibrate_button.config(state=tk.NORMAL))
+                                print(f"Calibration successful. Torso Yaw Offset: {self.calibration_offset_x:.4f}, Torso Pitch Offset: {self.calibration_offset_y:.4f}, Head Yaw Offset: {self.calibration_head_yaw_offset:.4f}")
+                            else:
+                                self.master.after(0, lambda: self.calibration_status_label.config(text="Status: Recalibrate - Essential Landmarks Not Visible", fg="orange"))
+                                self.master.after(0, lambda: self.calibrate_button.config(state=tk.NORMAL))
+                                print("Calibration failed: Essential landmarks not sufficiently visible. Ensure full torso and head are in frame and lighting is good.")
+
+                        if self.calibrated:
+                            # --- LEFT STICK X (Torso Yaw) ---
+                            torso_yaw_relative = self.calculate_torso_yaw(results.pose_landmarks.landmark)
+                            if torso_yaw_relative is not None:
+                                current_joystick_x = self.map_yaw_to_joystick(torso_yaw_relative)
+
+                            # --- LEFT STICK Y (Torso Pitch) ---
+                            raw_torso_pitch = self.calculate_torso_pitch(results.pose_landmarks.landmark)
+                            if raw_torso_pitch is not None:
+                                current_joystick_y = self.map_pitch_to_joystick(raw_torso_pitch)
+                            else:
+                                current_joystick_y = JOYSTICK_CENTER
+
+                            # --- RIGHT STICK X (Head Yaw) ---
+                            head_yaw_relative = self.calculate_head_yaw(results.pose_landmarks.landmark)
+                            if head_yaw_relative is not None:
+                                current_right_joystick_x = self.map_head_yaw_to_joystick(head_yaw_relative)
+                            else:
+                                current_right_joystick_x = JOYSTICK_CENTER
+
+
+                    # Send joystick inputs
+                    self.gamepad.left_joystick_float(x_value_float=current_joystick_x, y_value_float=current_joystick_y)
+                    self.gamepad.right_joystick_float(x_value_float=current_right_joystick_x, y_value_float=current_right_joystick_y)
+                    self.gamepad.update()
+
+                    # Update GUI with current joystick state
+                    current_joystick_state = {
+                        'left_stick_x': current_joystick_x,
+                        'left_stick_y': current_joystick_y,
+                        'right_stick_x': current_right_joystick_x,
+                        'right_stick_y': current_right_joystick_y,
+                        'buttons': {}
+                    }
+                    if not joystick_data_queue.full():
+                        joystick_data_queue.put(current_joystick_state)
+
+                    # Display video feed
+                    img = cv2.resize(image, (640, 480))
+                    _, buffer = cv2.imencode('.png', img)
+                    png_data = buffer.tobytes()
+                    if not frame_queue.full():
+                        frame_queue.put(png_data)
+
+                except Exception as e:
+                    print(f"AN UNEXPECTED ERROR OCCURRED IN TRACKING LOOP: {e}")
+                    self.calibrated = False
+                    self.master.after(0, lambda: self.calibration_status_label.config(text=f"ERROR: {e.__class__.__name__}", fg="red"))
+                    time.sleep(0.5)
+                    continue
+
+            if self.cap and self.cap.isOpened():
+                self.cap.release()
+            print("Webcam released.")
+
+    # These helper functions were removed as their logic is now directly integrated
+    # into the main map_*_to_joystick functions with conditional checks.
+
+    def on_closing(self):
+        print("Stopping MediaPipe tracking...")
+        stop_event.set()
+        if self.popout_camera_window and self.popout_camera_window.winfo_exists():
+            self.popout_camera_window.destroy()
+        if self.popout_settings_window and self.popout_settings_window.winfo_exists():
+            self.popout_settings_window.destroy()
+        self.mediapipe_thread.join(timeout=2)
+        if self.mediapipe_thread.is_alive():
+            print("Warning: MediaPipe thread did not stop gracefully.")
+        self.master.destroy()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = JoystickTestGUI(root)
+    root.mainloop()
